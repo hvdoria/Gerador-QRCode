@@ -19,12 +19,12 @@ No tests, no build step.
 
 ## Structure / conventions
 - Identifiers and comments are in Portuguese (`_gerar`, `_salvar`, `cor_frente`, ...). Keep that style.
-- Theming: pass `COR[...]` pairs to widgets; CustomTkinter switches them with the light/dark toggle. Never use a single hex for themed UI. Build widgets through the helpers (`_cartao`, `_rotulo`, `_entrada`, `_botao_neutro`, `_segmentos`, `_deslizante`).
+- Theming: pass `COR[...]` pairs to widgets; CustomTkinter switches them with the theme selector (Sistema/Claro/Escuro; default follows the OS). Never use a single hex for themed UI. Build widgets through the helpers (`_cartao`, `_rotulo`, `_entrada`, `_botao_neutro`, `_segmentos`, `_deslizante`).
 - `_gerar()` rebuilds the QR from scratch. Typing and sliders go through `_agendar()` (debounce); clicks call `_gerar()` directly. Generation errors show in the preview area, not in a dialog.
 - `_conteudo_atual()` builds the payload: text tab = raw text; WiFi tab = `WIFI:T:...;S:...;P:...;H:...;;` with `\ ; , " :` escaped.
 
 ## Gotchas
-- `_detectar_wifi()` shells out to `netsh` (Windows only), decodes with `cp850`, and matches both Portuguese ("Conteúdo da chave") and English ("Key Content") output. It reads the saved WiFi password in clear text.
+- `_detectar_wifi()` shells out to `netsh` (Windows only), decodes as UTF-8 with `cp850` fallback (varies by Windows version), and matches Portuguese ("Conteúdo da chave") and English ("Key Content") output, ignoring case. It reads the saved WiFi password in clear text.
 - The `nopass` WiFi payload is `WIFI:T:nopass;S:...;;H:...;;` — the `;;` before `H:` terminates the record, so the hidden-network flag is effectively ignored for open networks.
 - `_segmentos()`/`_pintar_segmentos()` use the private `_buttons_dict` of `CTkSegmentedButton`; recheck them when upgrading CustomTkinter.
 - Fonts are hardcoded to "Segoe UI" (falls back on non-Windows systems).

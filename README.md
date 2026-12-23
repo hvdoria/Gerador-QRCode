@@ -11,7 +11,7 @@ Aplicativo desktop em Python (CustomTkinter) para gerar QR Codes de texto/URL ou
 - Cores personalizáveis do QR Code e do fundo.
 - Pré-visualização atualizada automaticamente a cada alteração.
 - Salvar como PNG ou JPEG.
-- Tema claro/escuro.
+- Tema claro/escuro: segue o sistema por padrão, com opção de fixar um dos dois.
 
 ## Requisitos
 

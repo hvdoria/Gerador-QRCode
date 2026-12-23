@@ -20,7 +20,6 @@ COR = {
     "acento":       ("#4F46E5", "#6366F1"),
     "acento_hover": ("#4338CA", "#4F46E5"),
     "trilho":       ("#DDE1EA", "#3A4050"),
-    "botao_tema":   ("#8A91A3", "#FFFFFF"),
     "erro":         ("#C62828", "#FF8A80"),
     "sucesso":      ("#1B7F46", "#6EDB9A"),
 }
@@ -37,6 +36,7 @@ CORRECAO = {
     "Máx":   qrcode.constants.ERROR_CORRECT_H,
 }
 SEGURANCA = {"WPA/WPA2": "WPA", "WEP": "WEP", "Sem senha": "nopass"}
+MODOS = {"Sistema": "system", "Claro": "light", "Escuro": "dark"}
 MSG_VAZIO = "Preencha os dados\npara gerar o QR Code"
 
 
@@ -104,7 +104,7 @@ class GeradorQRCode:
                              border_color=COR["borda"],
                              text_color=COR["texto"], font=self._fonte(), **kw)
 
-    def _segmentos(self, pai, valores, comando, inicial=None):
+    def _segmentos(self, pai, valores, comando, inicial=None, sobre="cartao"):
         seg = ctk.CTkSegmentedButton(
             pai, values=valores, height=34, corner_radius=8,
             fg_color=COR["hover"], unselected_color=COR["hover"],
@@ -120,8 +120,8 @@ class GeradorQRCode:
         seg.configure(command=ao_mudar)
         seg.set(inicial or valores[0])
         # Em escalas fracionárias (125%, 150%) sobra 1 px na borda direita;
-        # com a cor do cartão ele não aparece.
-        seg._buttons_dict[valores[-1]].configure(bg_color=COR["cartao"])
+        # com a cor do que está atrás ele não aparece.
+        seg._buttons_dict[valores[-1]].configure(bg_color=COR[sobre])
         self._pintar_segmentos(seg)
         return seg
 
@@ -166,12 +166,9 @@ class GeradorQRCode:
         ctk.CTkLabel(header, text="Gerador de QR Code",
                      font=self._fonte(22, "bold"),
                      text_color=COR["texto"]).pack(side="left")
-        self.sw_tema = ctk.CTkSwitch(
-            header, text="Modo escuro", command=self._toggle_tema,
-            font=self._fonte(12), text_color=COR["texto_suave"],
-            fg_color=COR["trilho"], progress_color=COR["acento"],
-            button_color=COR["botao_tema"], button_hover_color=COR["botao_tema"])
-        self.sw_tema.pack(side="right")
+        self.seg_tema = self._segmentos(header, list(MODOS), self._mudar_tema,
+                                        sobre="fundo")
+        self.seg_tema.pack(side="right")
 
         # Coluna esquerda: conteúdo + aparência
         esquerda = ctk.CTkFrame(self.root, fg_color="transparent")
@@ -274,24 +271,30 @@ class GeradorQRCode:
         self.entry_senha.configure(show="" if oculta else "●")
         self.btn_mostrar.configure(text="Ocultar" if oculta else "Mostrar")
 
+    @staticmethod
+    def _netsh_wlan(*args):
+        """Saída do netsh: UTF-8 ou cp850, conforme a versão do Windows."""
+        saida = subprocess.run(["netsh", "wlan", *args], capture_output=True).stdout
+        try:
+            return saida.decode("utf-8")
+        except UnicodeDecodeError:
+            return saida.decode("cp850")
+
     def _detectar_wifi(self):
         try:
-            r = subprocess.run(["netsh", "wlan", "show", "interfaces"],
-                               capture_output=True, text=True, encoding="cp850")
-            m = re.search(r"SSID\s*:\s(.+)", r.stdout)
+            m = re.search(r"SSID\s*:\s(.+)", self._netsh_wlan("show", "interfaces"))
             if not m:
                 messagebox.showwarning("WiFi", "Nenhuma rede WiFi conectada encontrada.")
                 return
             ssid = m.group(1).strip()
             self.var_ssid.set(ssid)
 
-            r2 = subprocess.run(
-                ["netsh", "wlan", "show", "profile", f"name={ssid}", "key=clear"],
-                capture_output=True, text=True, encoding="cp850")
-            sm = re.search(r"Conte[uú]do da chave\s*:\s(.+)", r2.stdout) or \
-                 re.search(r"Key Content\s*:\s(.+)", r2.stdout)
+            perfil = self._netsh_wlan("show", "profile", f"name={ssid}", "key=clear")
+            # Maiúsculas variam entre versões ("da chave" / "da Chave")
+            sm = re.search(r"(?:Conte[uú]do da chave|Key Content)\s*:\s(.+)",
+                           perfil, re.IGNORECASE)
             if sm:
-                self.var_senha.set(sm.group(1).strip())
+                self.var_senha.set(sm.group(1).rstrip("\r\n"))
             else:
                 self.var_senha.set("")
                 messagebox.showinfo("WiFi",
@@ -387,8 +390,9 @@ class GeradorQRCode:
         self.btn_salvar.configure(state="normal", fg_color=COR["acento"])
 
     # ── Tema ───────────────────────────────────────────────────────────────────
-    def _toggle_tema(self):
-        ctk.set_appearance_mode("dark" if self.sw_tema.get() else "light")
+    def _mudar_tema(self, nome):
+        # Em "system" o CustomTkinter acompanha o sistema com o app aberto
+        ctk.set_appearance_mode(MODOS[nome])
 
     # ── Cores do QR ───────────────────────────────────────────────────────────
     def _escolher_cor_frente(self):
@@ -483,7 +487,7 @@ class GeradorQRCode:
 
 
 if __name__ == "__main__":
-    ctk.set_appearance_mode("light")
+    ctk.set_appearance_mode("system")
     root = ctk.CTk()
     GeradorQRCode(root)
     root.mainloop()
