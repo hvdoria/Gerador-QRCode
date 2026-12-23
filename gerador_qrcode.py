@@ -1,10 +1,12 @@
 import re
 import subprocess
+import threading
+import webbrowser
 from tkinter import filedialog, messagebox, colorchooser
 
 import customtkinter as ctk
 import qrcode
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageGrab, ImageOps, ImageTk
 
 
 # ── Paleta ────────────────────────────────────────────────────────────────────
@@ -26,9 +28,10 @@ COR = {
 
 FONTE = "Segoe UI"
 TAM_PREVIEW = 340
+LARGURA_LEITURA = 390
 ATRASO_MS = 120
 
-ABA_TEXTO, ABA_WIFI = "Texto / URL", "WiFi"
+ABA_TEXTO, ABA_WIFI, ABA_LER = "Texto / URL", "WiFi", "Ler QR"
 CORRECAO = {
     "Baixa": qrcode.constants.ERROR_CORRECT_L,
     "Média": qrcode.constants.ERROR_CORRECT_M,
@@ -38,6 +41,115 @@ CORRECAO = {
 SEGURANCA = {"WPA/WPA2": "WPA", "WEP": "WEP", "Sem senha": "nopass"}
 MODOS = {"Sistema": "system", "Claro": "light", "Escuro": "dark"}
 MSG_VAZIO = "Preencha os dados\npara gerar o QR Code"
+MSG_LER = "Inicie a câmera ou abra uma imagem\npara ler um QR Code"
+MSG_SEM_CAMERA = ("Não foi possível usar a câmera.\n\n"
+                  "Verifique se ela está conectada, se outro app\n"
+                  "a está usando e se o Windows permite o acesso\n"
+                  "(Configurações > Privacidade > Câmera).")
+
+
+# ── Leitura ───────────────────────────────────────────────────────────────────
+# O OpenCV é importado dentro das funções para não atrasar a abertura do app.
+def decodificar(matriz):
+    """Lê um QR numa matriz do OpenCV. Devolve (texto, cantos) ou ("", None)."""
+    import cv2
+    try:
+        texto, cantos, _ = cv2.QRCodeDetector().detectAndDecode(matriz)
+    except (cv2.error, UnicodeDecodeError):
+        return "", None
+    if not texto or cantos is None:
+        return "", None
+    return texto, [(float(x), float(y)) for x, y in cantos.reshape(-1, 2)]
+
+
+def ler_imagem(img):
+    """Lê o QR de uma imagem do Pillow, tentando variações se preciso."""
+    import numpy as np
+    cinza = img.convert("L")
+    if max(cinza.size) > 2000:
+        cinza.thumbnail((2000, 2000))
+    menor = min(cinza.size)
+    for base in (cinza, ImageOps.invert(cinza)):
+        # A margem ajuda com imagens recortadas rente ao código.
+        margem = ImageOps.expand(base, max(20, menor // 8), fill=255)
+        tentativas = [base, margem]
+        if menor < 700:
+            tentativas.append(margem.resize((margem.width * 3, margem.height * 3),
+                                            Image.NEAREST))
+        for tentativa in tentativas:
+            texto, _ = decodificar(np.array(tentativa))
+            if texto:
+                return texto
+    return ""
+
+
+def interpretar_wifi(texto):
+    """Campos de um QR de WiFi ({"S": rede, "P": senha, ...}) ou None."""
+    if not texto.upper().startswith("WIFI:"):
+        return None
+    campos = {}
+    for parte in re.findall(r"((?:\\.|[^;\\])+);?", texto[5:], re.DOTALL):
+        chave, sep, valor = parte.partition(":")
+        if sep:
+            campos.setdefault(chave.upper(), re.sub(r"\\(.)", r"\1", valor,
+                                                    flags=re.DOTALL))
+    return campos if campos.get("S") else None
+
+
+class Camera(threading.Thread):
+    """Captura e decodifica em segundo plano. Não toca na interface: ela consulta
+    `quadro`, `texto` e `falhou` periodicamente."""
+
+    def __init__(self, indice):
+        super().__init__(daemon=True)
+        self.indice = indice
+        self.quadro = None
+        self.texto = ""
+        self.falhou = False
+        self._parar = threading.Event()
+
+    def parar(self):
+        self._parar.set()
+
+    def run(self):
+        captura = None
+        try:
+            import cv2
+            captura = cv2.VideoCapture(self.indice)
+            if not captura.isOpened() and self.indice > 0:
+                self.indice = 0  # passou da última câmera: volta à primeira
+                captura = cv2.VideoCapture(0)
+            captura.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            captura.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            # MJPG dá mais quadros por segundo em 720p. Precisa vir depois do
+            # tamanho: no DirectShow, mudar o tamanho desfaz o formato.
+            captura.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*"MJPG"))
+            erros = 0
+            while not self._parar.is_set():
+                ok, matriz = captura.read()
+                if not ok:
+                    erros += 1
+                    if erros > 20 or not captura.isOpened():
+                        self.falhou = True
+                        return
+                    self._parar.wait(0.05)
+                    continue
+                erros = 0
+                texto, cantos = decodificar(matriz)
+                img = Image.fromarray(cv2.cvtColor(matriz, cv2.COLOR_BGR2RGB))
+                if texto:
+                    ImageDraw.Draw(img).line(cantos + cantos[:2], fill="#22C55E",
+                                             width=8, joint="curve")
+                # Espelhada, como em qualquer prévia de webcam
+                self.quadro = ImageOps.mirror(img)
+                if texto:
+                    self.texto = texto
+                    return
+        except Exception:
+            self.falhou = True
+        finally:
+            if captura is not None:
+                captura.release()
 
 
 class GeradorQRCode:
@@ -50,12 +162,17 @@ class GeradorQRCode:
         self.cor_frente = "#000000"
         self.cor_fundo = "#FFFFFF"
         self._tarefa = None
+        self.camera = None
+        self._indice_camera = 0
+        self.texto_lido = ""
 
         self._build_ui()
         self._centralizar(960, 620)
         self._trocar_aba(ABA_TEXTO)
         # O CustomTkinter define o próprio ícone logo após abrir; aplicar depois.
         self.root.after(300, self._definir_icone)
+        self.root.protocol("WM_DELETE_WINDOW", self._fechar)
+        self.root.bind("<Control-v>", self._ao_colar)
 
     # ── Janela ─────────────────────────────────────────────────────────────────
     def _centralizar(self, w, h):
@@ -186,14 +303,15 @@ class GeradorQRCode:
         cartao.grid_columnconfigure(0, weight=1)
         cartao.grid_rowconfigure(1, weight=1)
 
-        self.seg_aba = self._segmentos(cartao, [ABA_TEXTO, ABA_WIFI],
+        self.seg_aba = self._segmentos(cartao, [ABA_TEXTO, ABA_WIFI, ABA_LER],
                                        self._trocar_aba)
-        self.seg_aba.grid_columnconfigure((0, 1), uniform="aba")
+        self.seg_aba.grid_columnconfigure((0, 1, 2), uniform="aba")
         self.seg_aba.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 10))
 
-        # As duas abas ocupam a mesma célula: a janela não muda de tamanho.
+        # As abas ocupam a mesma célula: a janela não muda de tamanho.
         self.abas = {ABA_TEXTO: self._build_tab_texto(cartao),
-                     ABA_WIFI: self._build_tab_wifi(cartao)}
+                     ABA_WIFI: self._build_tab_wifi(cartao),
+                     ABA_LER: self._build_tab_ler(cartao)}
         for aba in self.abas.values():
             aba.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 14))
 
@@ -203,7 +321,17 @@ class GeradorQRCode:
                 aba.grid()
             else:
                 aba.grid_remove()
-        self._gerar()
+        self._parar_camera()
+        if nome == ABA_LER:
+            # Opções e botão de salvar só valem para gerar
+            self.cartao_opcoes.grid_remove()
+            self.btn_salvar.grid_remove()
+            self._limpar_leitura()
+            self._mostrar_aviso(MSG_LER)
+        else:
+            self.cartao_opcoes.grid()
+            self.btn_salvar.grid()
+            self._gerar()
 
     # ── Aba Texto ──────────────────────────────────────────────────────────────
     def _build_tab_texto(self, pai):
@@ -304,9 +432,202 @@ class GeradorQRCode:
         except Exception as e:
             messagebox.showerror("Erro", f"Não foi possível detectar o WiFi:\n{e}")
 
+    # ── Aba Ler QR ─────────────────────────────────────────────────────────────
+    def _build_tab_ler(self, pai):
+        aba = ctk.CTkFrame(pai, fg_color="transparent")
+        aba.grid_columnconfigure((0, 1), weight=1, uniform="ler")
+        aba.grid_rowconfigure(4, weight=1)
+
+        self.btn_camera = ctk.CTkButton(
+            aba, text="Iniciar câmera", command=self._alternar_camera, height=40,
+            corner_radius=8, font=self._fonte(14, "bold"), text_color="#FFFFFF",
+            fg_color=COR["acento"], hover_color=COR["acento_hover"])
+        self.btn_camera.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.btn_trocar = self._botao_neutro(aba, "Trocar câmera",
+                                             self._trocar_camera)
+        self.btn_trocar.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        self.btn_trocar.grid_remove()
+
+        self._botao_neutro(aba, "Abrir imagem", self._abrir_imagem).grid(
+            row=1, column=0, sticky="ew", padx=(0, 4), pady=(8, 0))
+        self._botao_neutro(aba, "Colar imagem", self._colar_imagem).grid(
+            row=1, column=1, sticky="ew", padx=(4, 0), pady=(8, 0))
+        self._rotulo(aba, "Também dá para colar um print com Ctrl+V.",
+                     suave=True).grid(row=2, column=0, columnspan=2,
+                                      sticky="w", pady=(4, 10))
+
+        self.lbl_resultado = self._rotulo(aba, "Conteúdo lido")
+        self.lbl_resultado.grid(row=3, column=0, columnspan=2, sticky="w")
+        self.txt_lido = ctk.CTkTextbox(
+            aba, height=120, wrap="word", corner_radius=8, border_width=1,
+            fg_color=COR["campo"], border_color=COR["borda"],
+            text_color=COR["texto"], font=self._fonte(), state="disabled")
+        self.txt_lido.grid(row=4, column=0, columnspan=2, sticky="nsew",
+                           pady=(4, 8))
+
+        self.btn_copiar = self._botao_neutro(aba, "Copiar",
+                                             lambda: self._copiar(self.texto_lido))
+        self.btn_copiar.grid(row=5, column=0, sticky="ew", padx=(0, 4))
+        # Muda conforme o conteúdo: abrir link ou copiar a senha do WiFi
+        self.btn_acao = self._botao_neutro(aba, "Abrir link", None)
+        self.btn_acao.grid(row=5, column=1, sticky="ew", padx=(4, 0))
+        return aba
+
+    def _escrever_lido(self, texto):
+        self.txt_lido.configure(state="normal")
+        self.txt_lido.delete("1.0", "end")
+        self.txt_lido.insert("1.0", texto)
+        self.txt_lido.configure(state="disabled")
+
+    def _limpar_leitura(self):
+        self.texto_lido = ""
+        self.lbl_resultado.configure(text="Conteúdo lido")
+        self._escrever_lido("")
+        self.btn_copiar.configure(state="disabled")
+        self.btn_acao.grid_remove()
+
+    def _mostrar_leitura(self, texto):
+        self.texto_lido = texto
+        self.btn_copiar.configure(state="normal")
+        wifi = interpretar_wifi(texto)
+        if wifi:
+            senha = wifi.get("P", "")
+            self.lbl_resultado.configure(text="Rede WiFi")
+            self._escrever_lido(f"Rede: {wifi['S']}\n"
+                                f"Senha: {senha or '(sem senha)'}\n"
+                                f"Segurança: {wifi.get('T') or 'nopass'}")
+            if senha:
+                self.btn_acao.configure(text="Copiar senha",
+                                        command=lambda: self._copiar(senha))
+                self.btn_acao.grid()
+        else:
+            self._escrever_lido(texto)
+            # O link nunca abre sozinho: a pessoa vê o endereço antes.
+            if re.fullmatch(r"https?://\S+", texto, re.IGNORECASE):
+                self.lbl_resultado.configure(text="Link")
+                self.btn_acao.configure(text="Abrir link",
+                                        command=lambda: webbrowser.open(texto))
+                self.btn_acao.grid()
+        self._status("✓ QR Code lido", "sucesso")
+
+    def _status(self, texto, cor="texto_suave"):
+        self.lbl_status.configure(text=texto, text_color=COR[cor])
+
+    def _copiar(self, texto):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(texto)
+        self._status("✓ Copiado", "sucesso")
+
+    # Imagem
+    def _abrir_imagem(self):
+        caminho = filedialog.askopenfilename(
+            title="Abrir imagem com QR Code",
+            filetypes=[("Imagens", "*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff"),
+                       ("Todos", "*.*")])
+        if caminho:
+            self._ler_arquivo(caminho)
+
+    def _ler_arquivo(self, caminho):
+        try:
+            with Image.open(caminho) as img:
+                self._ler_e_mostrar(img)
+        except Exception:
+            self._parar_camera()
+            self._limpar_leitura()
+            self._mostrar_aviso("Não foi possível abrir essa imagem.", "erro")
+
+    def _colar_imagem(self):
+        try:
+            conteudo = ImageGrab.grabclipboard()
+        except Exception:
+            conteudo = None
+        if isinstance(conteudo, Image.Image):
+            self._ler_e_mostrar(conteudo)
+        elif conteudo:  # arquivos copiados no Explorador
+            self._ler_arquivo(conteudo[0])
+        else:
+            self._status("Não há imagem na área de transferência", "erro")
+
+    def _ao_colar(self, _evento):
+        if self.seg_aba.get() == ABA_LER:
+            self._colar_imagem()
+
+    def _ler_e_mostrar(self, img):
+        self._parar_camera()
+        self._limpar_leitura()
+        # Orientação da foto e fundo branco no lugar da transparência
+        img = ImageOps.exif_transpose(img).convert("RGBA")
+        img = Image.alpha_composite(Image.new("RGBA", img.size, "white"),
+                                    img).convert("RGB")
+        self._mostrar_ajustada(img)
+        texto = ler_imagem(img)
+        if texto:
+            self._mostrar_leitura(texto)
+        else:
+            self._status("Nenhum QR Code encontrado na imagem", "erro")
+
+    def _mostrar_ajustada(self, img):
+        fator = min(LARGURA_LEITURA / img.width, TAM_PREVIEW / img.height)
+        self._mostrar_imagem(img, (max(1, round(img.width * fator)),
+                                   max(1, round(img.height * fator))))
+
+    # Câmera
+    def _alternar_camera(self):
+        if self.camera:
+            self._parar_camera()
+            self._mostrar_aviso(MSG_LER)
+        else:
+            self._iniciar_camera()
+
+    def _trocar_camera(self):
+        self._parar_camera()
+        self._indice_camera += 1  # Camera volta à primeira se não existir
+        self._iniciar_camera()
+
+    def _iniciar_camera(self):
+        self._limpar_leitura()
+        self._mostrar_aviso("Abrindo a câmera…")
+        self.btn_camera.configure(text="Parar câmera")
+        self.btn_camera.grid_configure(columnspan=1, padx=(0, 4))
+        self.btn_trocar.grid()
+        self.camera = Camera(self._indice_camera)
+        self.camera.start()
+        self._acompanhar_camera(self.camera, None)
+
+    def _parar_camera(self):
+        if not self.camera:
+            return
+        self._indice_camera = self.camera.indice
+        self.camera.parar()
+        self.camera.join(timeout=2)  # libera o aparelho antes de seguir
+        self.camera = None
+        self.btn_camera.configure(text="Iniciar câmera")
+        self.btn_camera.grid_configure(columnspan=2, padx=0)
+        self.btn_trocar.grid_remove()
+
+    def _acompanhar_camera(self, camera, anterior):
+        if camera is not self.camera:
+            return  # parada ou trocada
+        texto, falhou, quadro = camera.texto, camera.falhou, camera.quadro
+        if quadro is not None and quadro is not anterior:
+            self._mostrar_ajustada(quadro)
+            self._status("Aponte a câmera para o QR Code")
+        if texto:
+            self._parar_camera()
+            self._mostrar_leitura(texto)
+        elif falhou:
+            self._parar_camera()
+            self._mostrar_aviso(MSG_SEM_CAMERA, "erro")
+        else:
+            self.root.after(30, self._acompanhar_camera, camera, quadro)
+
+    def _fechar(self):
+        self._parar_camera()
+        self.root.destroy()
+
     # ── Opções compartilhadas ──────────────────────────────────────────────────
     def _build_opcoes(self, pai):
-        cartao = self._cartao(pai)
+        cartao = self.cartao_opcoes = self._cartao(pai)
         cartao.grid(row=1, column=0, sticky="ew", pady=(12, 0))
         cartao.grid_columnconfigure((0, 1), weight=1, uniform="opcao")
 
@@ -379,11 +700,13 @@ class GeradorQRCode:
         self.lbl_status.configure(text="")
         self.btn_salvar.configure(state="disabled", fg_color=COR["trilho"])
 
-    def _mostrar_qr(self):
-        img = ctk.CTkImage(self.qr_pil, size=(TAM_PREVIEW, TAM_PREVIEW))
-        self.lbl_imagem.configure(image=img)
+    def _mostrar_imagem(self, img, tamanho):
+        self.lbl_imagem.configure(image=ctk.CTkImage(img, size=tamanho))
         self.lbl_aviso.place_forget()
         self.lbl_imagem.place(relx=0.5, rely=0.5, anchor="center")
+
+    def _mostrar_qr(self):
+        self._mostrar_imagem(self.qr_pil, (TAM_PREVIEW, TAM_PREVIEW))
         w, h = self.qr_pil.size
         self.lbl_status.configure(text=f"Imagem final: {w} × {h} px",
                                   text_color=COR["texto_suave"])
@@ -440,6 +763,8 @@ class GeradorQRCode:
             self.root.after_cancel(self._tarefa)
             self._tarefa = None
 
+        if self.seg_aba.get() == ABA_LER:
+            return
         conteudo = self._conteudo_atual()
         if not conteudo:
             self._mostrar_aviso(MSG_VAZIO)
