@@ -1,6 +1,6 @@
 # Gerador de QR Code
 
-Aplicativo desktop em Python (Tkinter) para gerar QR Codes de texto/URL ou de redes WiFi, com pré-visualização em tempo real e exportação para imagem.
+Aplicativo desktop em Python (CustomTkinter) para gerar QR Codes de texto/URL ou de redes WiFi, com pré-visualização em tempo real e exportação para imagem.
 
 ## Funcionalidades
 
@@ -11,19 +11,19 @@ Aplicativo desktop em Python (Tkinter) para gerar QR Codes de texto/URL ou de re
 - Cores personalizáveis do QR Code e do fundo.
 - Pré-visualização atualizada automaticamente a cada alteração.
 - Salvar como PNG ou JPEG.
-- Tema claro/escuro.
+- Tema claro/escuro: segue o sistema por padrão, com opção de fixar um dos dois.
 
 ## Requisitos
 
 - Python 3 com Tkinter (incluído no instalador oficial do Python para Windows/macOS; no Linux pode exigir o pacote `python3-tk`).
-- Bibliotecas: `qrcode` e `Pillow`.
+- Bibliotecas: `qrcode`, `Pillow` e `customtkinter`.
 
 A detecção automática de WiFi usa `netsh`, disponível apenas no Windows. Em outros sistemas, o restante do aplicativo funciona, mas o SSID e a senha devem ser digitados manualmente.
 
 ## Instalação
 
 ```bash
-pip install "qrcode[pil]"
+pip install "qrcode[pil]" customtkinter
 ```
 
 (`qrcode[pil]` instala também o Pillow.)
@@ -38,4 +38,4 @@ python gerador_qrcode.py
 
 1. Escolha a aba **Texto / URL** ou **WiFi** e preencha os dados.
 2. Ajuste correção de erro, tamanho, borda e cores, se desejar.
-3. Clique em **Salvar QR Code como PNG** e escolha o destino (PNG ou JPEG).
+3. Clique em **Salvar QR Code** e escolha o destino (PNG ou JPEG).
