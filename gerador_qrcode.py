@@ -1,6 +1,7 @@
 import re
 import subprocess
 import threading
+import time
 import webbrowser
 from tkinter import filedialog, messagebox, colorchooser
 
@@ -29,6 +30,7 @@ COR = {
 FONTE = "Segoe UI"
 TAM_PREVIEW = 340
 LARGURA_LEITURA = 390
+ESPERA_CAMERA = 30  # segundos ligada após ler, à espera de uma nova leitura
 ATRASO_MS = 120
 
 ABA_TEXTO, ABA_WIFI, ABA_LER = "Texto / URL", "WiFi", "Ler QR"
@@ -49,37 +51,39 @@ MSG_SEM_CAMERA = ("Não foi possível usar a câmera.\n\n"
 
 
 # ── Leitura ───────────────────────────────────────────────────────────────────
-# O OpenCV é importado dentro das funções para não atrasar a abertura do app.
-def decodificar(matriz):
-    """Lê um QR numa matriz do OpenCV. Devolve (texto, cantos) ou ("", None)."""
-    import cv2
-    try:
-        texto, cantos, _ = cv2.QRCodeDetector().detectAndDecode(matriz)
-    except (cv2.error, UnicodeDecodeError):
-        return "", None
-    if not texto or cantos is None:
-        return "", None
-    return texto, [(float(x), float(y)) for x, y in cantos.reshape(-1, 2)]
+# OpenCV (câmera) e ZXing (leitura) são importados dentro das funções para não
+# atrasar a abertura do app.
+def decodificar(imagem):
+    """Lê um QR numa imagem do Pillow ou matriz. Devolve (texto, cantos) ou
+    ("", None)."""
+    # O leitor do OpenCV falha com QR estilizado (pontos redondos, logo no meio)
+    import zxingcpp
+    for lido in zxingcpp.read_barcodes(imagem,
+                                       formats=zxingcpp.BarcodeFormat.QRCode):
+        try:
+            texto = lido.bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            texto = lido.text
+        if texto:
+            p = lido.position
+            return texto, [(c.x, c.y) for c in (p.top_left, p.top_right,
+                                                p.bottom_right, p.bottom_left)]
+    return "", None
 
 
 def ler_imagem(img):
     """Lê o QR de uma imagem do Pillow, tentando variações se preciso."""
-    import numpy as np
     cinza = img.convert("L")
-    if max(cinza.size) > 2000:
-        cinza.thumbnail((2000, 2000))
-    menor = min(cinza.size)
-    for base in (cinza, ImageOps.invert(cinza)):
-        # A margem ajuda com imagens recortadas rente ao código.
-        margem = ImageOps.expand(base, max(20, menor // 8), fill=255)
-        tentativas = [base, margem]
-        if menor < 700:
-            tentativas.append(margem.resize((margem.width * 3, margem.height * 3),
-                                            Image.NEAREST))
-        for tentativa in tentativas:
-            texto, _ = decodificar(np.array(tentativa))
-            if texto:
-                return texto
+    # A margem ajuda com imagens recortadas rente ao código.
+    margem = ImageOps.expand(cinza, max(20, min(cinza.size) // 8), fill=255)
+    tentativas = [cinza, margem]
+    if min(cinza.size) < 700:
+        tentativas.append(margem.resize((margem.width * 3, margem.height * 3),
+                                        Image.BICUBIC))
+    for tentativa in tentativas:
+        texto, _ = decodificar(tentativa)
+        if texto:
+            return texto
     return ""
 
 
@@ -98,7 +102,8 @@ def interpretar_wifi(texto):
 
 class Camera(threading.Thread):
     """Captura e decodifica em segundo plano. Não toca na interface: ela consulta
-    `quadro`, `texto` e `falhou` periodicamente."""
+    `quadro`, `texto` e `falhou` periodicamente. Depois de ler, fica em espera
+    por ESPERA_CAMERA segundos e então se desliga."""
 
     def __init__(self, indice):
         super().__init__(daemon=True)
@@ -106,10 +111,42 @@ class Camera(threading.Thread):
         self.quadro = None
         self.texto = ""
         self.falhou = False
+        self.repetido = False  # o QR à vista é o que acabou de ser lido
+        self._ignorar = ""
+        self._visto = 0.0
         self._parar = threading.Event()
+        self._retomar = threading.Event()
 
     def parar(self):
         self._parar.set()
+
+    def nova_leitura(self):
+        # Sem isso, o QR ainda à frente da câmera seria relido no mesmo instante
+        self._ignorar = self.texto
+        self._visto = time.monotonic()
+        self.quadro = None
+        self.texto = ""
+        self._retomar.set()
+
+    def _ja_lido(self, texto):
+        """Ignora o último QR até ele sair da vista por um momento."""
+        agora = time.monotonic()
+        if texto and texto == self._ignorar:
+            self._visto = agora
+            return True
+        if texto or agora - self._visto > 0.5:
+            self._ignorar = ""
+        return False
+
+    def _esperar(self, captura):
+        """True se pediram nova leitura; False se é para desligar."""
+        limite = time.monotonic() + ESPERA_CAMERA
+        while not self._parar.is_set() and time.monotonic() < limite:
+            if self._retomar.is_set():
+                return True
+            captura.grab()  # descarta quadros, para não retomar com um antigo
+            self._parar.wait(0.02)
+        return False
 
     def run(self):
         captura = None
@@ -135,16 +172,21 @@ class Camera(threading.Thread):
                     self._parar.wait(0.05)
                     continue
                 erros = 0
-                texto, cantos = decodificar(matriz)
                 img = Image.fromarray(cv2.cvtColor(matriz, cv2.COLOR_BGR2RGB))
+                texto, cantos = decodificar(img)
+                self.repetido = self._ja_lido(texto)
+                if self.repetido:
+                    texto = ""
                 if texto:
                     ImageDraw.Draw(img).line(cantos + cantos[:2], fill="#22C55E",
                                              width=8, joint="curve")
                 # Espelhada, como em qualquer prévia de webcam
                 self.quadro = ImageOps.mirror(img)
                 if texto:
+                    self._retomar.clear()
                     self.texto = texto
-                    return
+                    if not self._esperar(captura):
+                        return
         except Exception:
             self.falhou = True
         finally:
@@ -573,11 +615,31 @@ class GeradorQRCode:
 
     # Câmera
     def _alternar_camera(self):
-        if self.camera:
+        if self.camera and self.camera.texto:
+            self._nova_leitura()
+        elif self.camera:
             self._parar_camera()
             self._mostrar_aviso(MSG_LER)
         else:
             self._iniciar_camera()
+
+    def _nova_leitura(self):
+        self._limpar_leitura()
+        self._botoes_camera("Parar câmera", "Trocar câmera", self._trocar_camera)
+        self.root.after_cancel(self._tarefa_espera)
+        self.camera.nova_leitura()
+        self._acompanhar_camera(self.camera, None)
+
+    def _encerrar_espera(self):
+        # Mantém o resultado na tela; o próximo clique liga a câmera de novo
+        self._parar_camera()
+        self.btn_camera.configure(text="Nova leitura")
+
+    def _botoes_camera(self, principal, secundario, comando):
+        self.btn_camera.configure(text=principal)
+        self.btn_camera.grid_configure(columnspan=1, padx=(0, 4))
+        self.btn_trocar.configure(text=secundario, command=comando)
+        self.btn_trocar.grid()
 
     def _trocar_camera(self):
         self._parar_camera()
@@ -587,39 +649,53 @@ class GeradorQRCode:
     def _iniciar_camera(self):
         self._limpar_leitura()
         self._mostrar_aviso("Abrindo a câmera…")
-        self.btn_camera.configure(text="Parar câmera")
-        self.btn_camera.grid_configure(columnspan=1, padx=(0, 4))
-        self.btn_trocar.grid()
+        self._botoes_camera("Parar câmera", "Trocar câmera", self._trocar_camera)
         self.camera = Camera(self._indice_camera)
         self.camera.start()
         self._acompanhar_camera(self.camera, None)
 
     def _parar_camera(self):
+        self.btn_camera.configure(text="Iniciar câmera")
         if not self.camera:
             return
         self._indice_camera = self.camera.indice
         self.camera.parar()
         self.camera.join(timeout=2)  # libera o aparelho antes de seguir
         self.camera = None
-        self.btn_camera.configure(text="Iniciar câmera")
         self.btn_camera.grid_configure(columnspan=2, padx=0)
         self.btn_trocar.grid_remove()
 
     def _acompanhar_camera(self, camera, anterior):
         if camera is not self.camera:
             return  # parada ou trocada
+        ativa = camera.is_alive()  # antes do resto: ela pode terminar no meio
         texto, falhou, quadro = camera.texto, camera.falhou, camera.quadro
         if quadro is not None and quadro is not anterior:
             self._mostrar_ajustada(quadro)
-            self._status("Aponte a câmera para o QR Code")
+            self._status("Este já foi lido. Mostre o próximo QR Code"
+                         if camera.repetido else "Aponte a câmera para o QR Code")
         if texto:
-            self._parar_camera()
+            self._botoes_camera("Nova leitura", "Desligar câmera",
+                                self._encerrar_espera)
             self._mostrar_leitura(texto)
+            self._aguardar_nova_leitura(camera)
         elif falhou:
             self._parar_camera()
             self._mostrar_aviso(MSG_SEM_CAMERA, "erro")
+        elif not ativa:  # a espera acabou bem na hora do clique
+            self._parar_camera()
+            self._iniciar_camera()
         else:
             self.root.after(30, self._acompanhar_camera, camera, quadro)
+
+    def _aguardar_nova_leitura(self, camera):
+        if camera is not self.camera:
+            return
+        if camera.is_alive():
+            self._tarefa_espera = self.root.after(
+                50, self._aguardar_nova_leitura, camera)
+        else:
+            self._encerrar_espera()
 
     def _fechar(self):
         self._parar_camera()
